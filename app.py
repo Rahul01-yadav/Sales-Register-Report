@@ -7,7 +7,8 @@ from io import BytesIO
 
 import pandas as pd
 import streamlit as st
-
+import subprocess
+import sys
 from playwright.sync_api import sync_playwright
 
 from openpyxl import load_workbook
@@ -1349,6 +1350,47 @@ if st.button("Start Process", type="primary"):
         st.info("Opening SAP...")
 
         with sync_playwright() as p:
+
+            # ==========================================
+            # INSTALL PLAYWRIGHT CHROMIUM FOR STREAMLIT
+            # ==========================================
+
+            browser_dir = Path.home() / ".cache" / "ms-playwright"
+
+            browser_dir.mkdir(
+                parents=True,
+                exist_ok=True
+            )
+
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(
+                browser_dir
+            )
+
+            st.info("Installing/checking Chromium browser...")
+
+            install_result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "playwright",
+                    "install",
+                    "chromium"
+                ],
+                capture_output=True,
+                text=True
+            )
+
+            if install_result.returncode != 0:
+                raise RuntimeError(
+                    "Chromium installation failed:\n"
+                    + install_result.stderr
+                )
+
+            st.success("Chromium installed successfully.")
+
+            # ==========================================
+            # OPEN HEADLESS BROWSER
+            # ==========================================
 
             browser = p.chromium.launch(
                 headless=True
