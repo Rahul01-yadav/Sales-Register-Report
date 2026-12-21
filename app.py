@@ -3,10 +3,10 @@ import os
 import zipfile
 from pathlib import Path
 from datetime import datetime
+from io import BytesIO
 
 import pandas as pd
 import streamlit as st
-import pyperclip
 
 from playwright.sync_api import sync_playwright
 
@@ -46,7 +46,7 @@ SAP_ORIGIN = (
     "https://vhntqws3wd01.sap.ntfholding.com:44380"
 )
 
-SAP_USER = "IT_20240"
+SAP_USER = "XXXX"
 
 
 # ==================================================
@@ -130,53 +130,12 @@ EXCLUDED_BASIC_BILLING_TYPES = [
 
 
 # ==================================================
-# DOWNLOAD FOLDER
+# STREAMLIT CLOUD OUTPUT FOLDER
 # ==================================================
 
 def get_download_folder():
 
-    home = Path.home()
-
-    if os.name == "nt":
-
-        try:
-
-            import winreg
-
-            key_path = (
-                r"Software\Microsoft\Windows\CurrentVersion"
-                r"\Explorer\User Shell Folders"
-            )
-
-            with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                key_path
-            ) as key:
-
-                value, _ = winreg.QueryValueEx(
-                    key,
-                    "{374DE290-123F-4565-9164-39C4925E467B}"
-                )
-
-            folder = Path(
-                os.path.expandvars(value)
-            ).expanduser()
-
-            if folder.is_dir():
-                return folder
-
-        except (OSError, ImportError):
-            pass
-
-    for folder in [
-        home / "Downloads",
-        home / "OneDrive" / "Downloads"
-    ]:
-
-        if folder.is_dir():
-            return folder
-
-    folder = home / "Downloads"
+    folder = Path("/tmp/sap_sales_register")
 
     folder.mkdir(
         parents=True,
@@ -258,27 +217,6 @@ def save_download(download, download_dir, file_name):
         )
 
         return alternate_path
-
-
-# ==================================================
-# OPEN EXCEL FILE
-# ==================================================
-
-def open_excel_file(file_path):
-
-    if os.name != "nt":
-
-        raise OSError(
-            "Automatic opening is supported on Windows only."
-        )
-
-    if not file_path.is_file():
-
-        raise FileNotFoundError(
-            str(file_path)
-        )
-
-    os.startfile(str(file_path))
 
 
 # ==================================================
@@ -412,6 +350,137 @@ def sort_customer_groups(result):
     )
 
 # ==================================================
+# CLEAN COLUMN NAMES
+# ==================================================
+
+def clean_column_names(df):
+
+    df.columns = (
+        df.columns.astype(str)
+        .str.replace("\u00a0", " ", regex=False)
+        .str.strip()
+    )
+
+    return df
+
+
+# ==================================================
+# FIND SOURCE COLUMN
+# ==================================================
+
+def find_column(df, possible_names, required=True):
+
+    normalized = {
+        str(column).strip().casefold(): column
+        for column in df.columns
+    }
+
+    for name in possible_names:
+
+        match = normalized.get(
+            name.strip().casefold()
+        )
+
+        if match is not None:
+            return match
+
+    if required:
+
+        raise ValueError(
+            f"Required column not found.\n"
+            f"Expected one of: {possible_names}\n"
+            f"Available columns: {df.columns.tolist()}"
+        )
+
+    return None
+
+
+# ==================================================
+# CLEAN CUSTOMER CODE
+# ==================================================
+
+def clean_customer_code(series):
+
+    return (
+        series.astype("string")
+        .str.strip()
+        .str.replace(r"\.0$", "", regex=True)
+    )
+
+
+# ==================================================
+# CONVERT AMOUNT TO NUMBER
+# ==================================================
+
+def clean_amount(series):
+
+    return pd.to_numeric(
+        series.astype(str)
+        .str.replace(",", "", regex=False)
+        .str.replace("₹", "", regex=False)
+        .str.strip(),
+        errors="coerce"
+    ).fillna(0)
+
+
+# ==================================================
+# CREATE BLANK ROW
+# ==================================================
+
+def create_blank_row(columns):
+
+    return {
+        column: None
+        for column in columns
+    }
+
+
+# ==================================================
+# SORT AND SEPARATE SHORT NAME GROUPS
+# ==================================================
+
+def sort_customer_groups(result):
+
+    result = result.sort_values(
+        by=["Short Name", "Customer"],
+        key=lambda col: (
+            col.astype(str)
+            .str.strip()
+            .str.casefold()
+        ),
+        kind="stable"
+    ).reset_index(drop=True)
+
+    customer_rows = []
+
+    previous_short_name = None
+
+    for _, row in result.iterrows():
+
+        current_short_name = (
+            str(row["Short Name"]).strip()
+        )
+
+        if (
+            previous_short_name is not None
+            and current_short_name != previous_short_name
+        ):
+
+            customer_rows.append(
+                create_blank_row(result.columns)
+            )
+
+        customer_rows.append(row.to_dict())
+
+        previous_short_name = current_short_name
+
+    return pd.DataFrame(
+        customer_rows,
+        columns=result.columns
+    )
+
+
+# ==================================================
 # CREATE ONE CUSTOMER + TOOLING SUMMARY
 # ==================================================
 
@@ -422,10 +491,6 @@ def create_amount_summary(
     month_order
 ):
 
-    # ==============================================
-    # ALL CUSTOMER CODES
-    # ==============================================
-
     all_customers = pd.DataFrame({
         "Customer": CUSTOMERS
     })
@@ -433,10 +498,6 @@ def create_amount_summary(
     all_customers["Customer"] = (
         all_customers["Customer"].astype(str)
     )
-
-    # ==============================================
-    # CUSTOMER DETAILS
-    # ==============================================
 
     customer_details = (
         working.sort_values("Billing Date")
@@ -450,10 +511,6 @@ def create_amount_summary(
         )
     )
 
-    # ==============================================
-    # MONTHLY CUSTOMER SALES
-    # ==============================================
-
     monthly = working.groupby(
         ["Customer", "Month"],
         as_index=False
@@ -464,10 +521,6 @@ def create_amount_summary(
             amount_column: "Amount"
         }
     )
-
-    # ==============================================
-    # CUSTOMER PIVOT
-    # ==============================================
 
     if monthly.empty:
 
@@ -490,10 +543,6 @@ def create_amount_summary(
             fill_value=0
         ).reset_index()
 
-    # ==============================================
-    # MERGE CUSTOMER DETAILS
-    # ==============================================
-
     result = all_customers.merge(
         customer_details,
         on="Customer",
@@ -505,10 +554,6 @@ def create_amount_summary(
         on="Customer",
         how="left"
     )
-
-    # ==============================================
-    # FILL CUSTOMER DETAILS
-    # ==============================================
 
     result["Name"] = result["Name"].fillna("")
 
@@ -522,35 +567,19 @@ def create_amount_summary(
         result["Location"].fillna("")
     )
 
-    # ==============================================
-    # FILL ZERO SALES
-    # ==============================================
-
     for month in month_order:
 
         result[month] = result[month].fillna(0)
 
-    # ==============================================
-    # FINANCIAL YEAR TOTAL
-    # ==============================================
-
     result[fy_name] = (
         result[month_order].sum(axis=1)
     )
-
-    # ==============================================
-    # CONVERT INTO LAKHS
-    # ==============================================
 
     amount_columns = [fy_name] + month_order
 
     result[amount_columns] = (
         result[amount_columns] / 100000
     ).round(2)
-
-    # ==============================================
-    # FINAL CUSTOMER COLUMN ORDER
-    # ==============================================
 
     result = result[
         [
@@ -564,10 +593,7 @@ def create_amount_summary(
 
     result = sort_customer_groups(result)
 
-    # ==================================================
     # TOOLING SALES SUMMARY
-    # ONLY MATERIAL STARTING WITH MOL-
-    # ==================================================
 
     tooling_data = working[
         working["Material"]
@@ -575,19 +601,11 @@ def create_amount_summary(
         .str.startswith("MOL-", na=False)
     ].copy()
 
-    # ==============================================
-    # FILTER TOOLING SHORT NAMES
-    # ==============================================
-
     tooling_data = tooling_data[
         tooling_data["Short Name"].isin(
             TOOLING_NAMES
         )
     ].copy()
-
-    # ==============================================
-    # TOOLING MONTHLY SALES
-    # ==============================================
 
     tooling_monthly = (
         tooling_data.groupby(
@@ -602,10 +620,6 @@ def create_amount_summary(
             }
         )
     )
-
-    # ==============================================
-    # TOOLING PIVOT
-    # ==============================================
 
     if tooling_monthly.empty:
 
@@ -637,17 +651,9 @@ def create_amount_summary(
             tooling_pivot.reset_index()
         )
 
-    # ==============================================
-    # TOOLING FINANCIAL YEAR TOTAL
-    # ==============================================
-
     tooling_result[fy_name] = (
         tooling_result[month_order].sum(axis=1)
     )
-
-    # ==============================================
-    # CONVERT TOOLING AMOUNT INTO LAKHS
-    # ==============================================
 
     tooling_result[amount_columns] = (
         tooling_result[amount_columns] / 100000
@@ -659,16 +665,13 @@ def create_amount_summary(
 
     return result, tooling_result
 
-
 # ==================================================
 # CREATE BOTH SALES SUMMARIES
 # ==================================================
 
 def create_sales_summary(source_file, output_folder):
 
-    # ==============================================
     # READ SAP EXCEL
-    # ==============================================
 
     df = pd.read_excel(source_file)
 
@@ -679,9 +682,7 @@ def create_sales_summary(source_file, output_folder):
         df.columns.tolist()
     )
 
-    # ==============================================
     # REMOVE UNWANTED COMPANY CODES
-    # ==============================================
 
     company_code_col = find_column(
         df,
@@ -726,9 +727,7 @@ def create_sales_summary(source_file, output_folder):
         )
     )
 
-    # ==============================================
     # SAVE FILTERED SALES REGISTER
-    # ==============================================
 
     filtered_file = (
         source_file.parent /
@@ -745,9 +744,7 @@ def create_sales_summary(source_file, output_folder):
         f"{filtered_file.name}"
     )
 
-    # ==============================================
     # FIND SOURCE COLUMNS
-    # ==============================================
 
     customer_col = find_column(
         df,
@@ -819,7 +816,6 @@ def create_sales_summary(source_file, output_folder):
         ]
     )
 
-    # BILLING TYPE COLUMN
     billing_type_col = find_column(
         df,
         [
@@ -829,9 +825,7 @@ def create_sales_summary(source_file, output_folder):
         ]
     )
 
-    # ==============================================
     # PREPARE WORKING DATA
-    # ==============================================
 
     working = df[
         [
@@ -857,17 +851,13 @@ def create_sales_summary(source_file, output_folder):
         "Billing Type"
     ]
 
-    # ==============================================
     # CLEAN CUSTOMER CODE
-    # ==============================================
 
     working["Customer"] = clean_customer_code(
         working["Customer"]
     )
 
-    # ==============================================
     # CLEAN TEXT COLUMNS
-    # ==============================================
 
     for col in [
         "Name",
@@ -882,9 +872,7 @@ def create_sales_summary(source_file, output_folder):
             .str.strip()
         )
 
-    # ==============================================
     # CLEAN BILLING DATE
-    # ==============================================
 
     working["Billing Date"] = pd.to_datetime(
         working["Billing Date"],
@@ -892,9 +880,7 @@ def create_sales_summary(source_file, output_folder):
         dayfirst=False
     )
 
-    # ==============================================
-    # CLEAN BOTH AMOUNT COLUMNS
-    # ==============================================
+    # CLEAN AMOUNTS
 
     working["Amount"] = clean_amount(
         working["Amount"]
@@ -904,9 +890,7 @@ def create_sales_summary(source_file, output_folder):
         working["Basic Amount"]
     )
 
-    # ==============================================
     # REMOVE INVALID CUSTOMER / DATE
-    # ==============================================
 
     working = working.dropna(
         subset=[
@@ -919,9 +903,7 @@ def create_sales_summary(source_file, output_folder):
         working["Customer"].ne("")
     ].copy()
 
-    # ==============================================
     # CUSTOMER SHORT NAME MAPPING
-    # ==============================================
 
     working["Short Name"] = (
         working["Customer"]
@@ -929,9 +911,7 @@ def create_sales_summary(source_file, output_folder):
         .fillna("")
     )
 
-    # ==============================================
     # FINANCIAL YEAR
-    # ==============================================
 
     today = datetime.today()
 
@@ -964,9 +944,7 @@ def create_sales_summary(source_file, output_folder):
         pd.DateOffset(months=1)
     )
 
-    # ==============================================
     # FILTER CURRENT FINANCIAL YEAR
-    # ==============================================
 
     working = working[
         (
@@ -980,9 +958,7 @@ def create_sales_summary(source_file, output_folder):
         )
     ].copy()
 
-    # ==============================================
     # MONTH ORDER
-    # ==============================================
 
     month_order = []
 
@@ -1003,10 +979,7 @@ def create_sales_summary(source_file, output_folder):
         .dt.strftime("%b-%y")
     )
 
-    # ==================================================
     # TOTAL AMOUNT SUMMARY
-    # ALL BILLING TYPES INCLUDED
-    # ==================================================
 
     st.info(
         "Calculating Total Amount summary..."
@@ -1019,10 +992,7 @@ def create_sales_summary(source_file, output_folder):
         month_order=month_order
     )
 
-    # ==================================================
     # BASIC AMOUNT SUMMARY
-    # EXCLUDE S1, ZFOC, ZVRI
-    # ==================================================
 
     st.info(
         "Filtering Billing Types for Basic Amount..."
@@ -1054,9 +1024,7 @@ def create_sales_summary(source_file, output_folder):
         )
     )
 
-    # ==============================================
     # STREAMLIT PREVIEW
-    # ==============================================
 
     st.subheader(
         "Total Amount - Customer Sales Summary"
@@ -1096,9 +1064,7 @@ def create_sales_summary(source_file, output_folder):
         use_container_width=True
     )
 
-    # ==============================================
     # OUTPUT FILE
-    # ==============================================
 
     date_label = datetime.now().strftime(
         "%d-%m-%Y"
@@ -1119,7 +1085,6 @@ def create_sales_summary(source_file, output_folder):
         output_file
     )
 
-
 # ==================================================
 # SAVE BOTH SUMMARY REPORTS TO EXCEL
 # ==================================================
@@ -1134,56 +1099,22 @@ def save_summary_excel(
     output_file
 ):
 
-    try:
+    with pd.ExcelWriter(
+        output_file,
+        engine="openpyxl"
+    ) as writer:
 
-        with pd.ExcelWriter(
-            output_file,
-            engine="openpyxl"
-        ) as writer:
-
-            result.to_excel(
-                writer,
-                sheet_name="Sales Summary",
-                index=False
-            )
-
-            basic_result.to_excel(
-                writer,
-                sheet_name="Basic Amount Summary",
-                index=False
-            )
-
-    except PermissionError:
-
-        timestamp = datetime.now().strftime("%H%M%S")
-
-        output_file = (
-            output_file.parent /
-            f"Updated_Sales_Register_"
-            f"{datetime.now().strftime('%d-%m-%Y')}_"
-            f"{timestamp}.xlsx"
+        result.to_excel(
+            writer,
+            sheet_name="Sales Summary",
+            index=False
         )
 
-        with pd.ExcelWriter(
-            output_file,
-            engine="openpyxl"
-        ) as writer:
-
-            result.to_excel(
-                writer,
-                sheet_name="Sales Summary",
-                index=False
-            )
-
-            basic_result.to_excel(
-                writer,
-                sheet_name="Basic Amount Summary",
-                index=False
-            )
-
-    # ==================================================
-    # LOAD WORKBOOK
-    # ==================================================
+        basic_result.to_excel(
+            writer,
+            sheet_name="Basic Amount Summary",
+            index=False
+        )
 
     workbook = load_workbook(output_file)
 
@@ -1214,10 +1145,6 @@ def save_summary_excel(
         )
     )
 
-    # ==================================================
-    # FORMAT BOTH SHEETS
-    # ==================================================
-
     reports = [
         ("Sales Summary", result, tooling_result),
         (
@@ -1231,7 +1158,6 @@ def save_summary_excel(
 
         sheet = workbook[sheet_name]
 
-        # CUSTOMER HEADER
         for cell in sheet[1]:
 
             cell.font = white_font
@@ -1240,7 +1166,6 @@ def save_summary_excel(
 
         sheet.row_dimensions[1].height = 25
 
-        # CUSTOMER NUMBER FORMATTING
         for row in range(2, sheet.max_row + 1):
 
             for col in range(5, sheet.max_column + 1):
@@ -1254,11 +1179,9 @@ def save_summary_excel(
                 cell.alignment = center_alignment
                 cell.border = thin_border
 
-        # TOOLING TABLE POSITION
         tooling_title_row = sheet.max_row + 3
         tooling_header_row = tooling_title_row + 1
 
-        # TOOLING TITLE
         sheet.cell(
             row=tooling_title_row,
             column=1,
@@ -1274,7 +1197,6 @@ def save_summary_excel(
             color="548235"
         )
 
-        # TOOLING HEADERS
         tooling_headers = (
             ["Tooling", fy_name] + month_order
         )
@@ -1294,7 +1216,6 @@ def save_summary_excel(
             cell.fill = tooling_fill
             cell.alignment = center_alignment
 
-        # TOOLING DATA
         for row_index, row_data in enumerate(
             tooling_data.itertuples(
                 index=False,
@@ -1325,7 +1246,6 @@ def save_summary_excel(
             tooling_header_row + len(tooling_data)
         )
 
-        # COLUMN WIDTHS
         widths = {
             "A": 18,
             "B": 38,
@@ -1346,16 +1266,13 @@ def save_summary_excel(
 
             sheet.column_dimensions[letter].width = 14
 
-        # FREEZE PANES
         sheet.freeze_panes = "E2"
 
-        # CUSTOMER FILTER
         sheet.auto_filter.ref = (
             f"A1:{get_column_letter(len(customer_data.columns))}"
             f"{len(customer_data) + 1}"
         )
 
-        # TOOLING ROW HEIGHT
         for row in range(
             tooling_header_row,
             tooling_last_row + 1
@@ -1363,15 +1280,28 @@ def save_summary_excel(
 
             sheet.row_dimensions[row].height = 21
 
-    # ==================================================
-    # SAVE WORKBOOK
-    # ==================================================
-
     workbook.save(output_file)
 
     workbook.close()
 
     return output_file
+
+
+# ==================================================
+# SAP CONFIGURATION
+# ==================================================
+
+SAP_USER = "XXXX"
+
+SAP_URL = (
+    "https://vhntqws3wd01.sap.ntfholding.com:44380/"
+    "sap/bc/ui2/flp?sap-client=100&sap-language=EN"
+)
+
+SAP_ORIGIN = (
+    "https://vhntqws3wd01.sap.ntfholding.com:44380"
+)
+
 
 # ==================================================
 # SAP PASSWORD
@@ -1395,15 +1325,7 @@ if st.button("Start Process", type="primary"):
         st.error("Please enter your SAP password.")
         st.stop()
 
-    if os.name != "nt":
-
-        st.error(
-            "This automation is configured for Windows."
-        )
-
-        st.stop()
-
-    download_dir = get_download_folder()
+    download_dir = Path("/tmp/sap_downloads")
 
     download_dir.mkdir(
         parents=True,
@@ -1422,17 +1344,14 @@ if st.button("Start Process", type="primary"):
 
     try:
 
-        # ==========================================
         # OPEN SAP BROWSER
-        # ==========================================
 
         st.info("Opening SAP...")
 
         with sync_playwright() as p:
 
             browser = p.chromium.launch(
-                channel="chrome",
-                headless=False
+                headless=True
             )
 
             context = browser.new_context(
@@ -1440,19 +1359,9 @@ if st.button("Start Process", type="primary"):
                 accept_downloads=True
             )
 
-            context.grant_permissions(
-                [
-                    "clipboard-read",
-                    "clipboard-write"
-                ],
-                origin=SAP_ORIGIN
-            )
-
             page = context.new_page()
 
-            # ======================================
             # SAP LOGIN
-            # ======================================
 
             page.goto(
                 SAP_URL,
@@ -1479,9 +1388,7 @@ if st.button("Start Process", type="primary"):
 
             page.wait_for_timeout(5000)
 
-            # ======================================
             # SESSION POPUP
-            # ======================================
 
             try:
 
@@ -1505,9 +1412,7 @@ if st.button("Start Process", type="primary"):
             except Exception:
                 pass
 
-            # ======================================
             # OPEN SALES REGISTER
-            # ======================================
 
             st.info("Opening Sales Register...")
 
@@ -1530,17 +1435,13 @@ if st.button("Start Process", type="primary"):
 
             page.wait_for_timeout(10000)
 
-            # ======================================
             # SALES REGISTER FRAME
-            # ======================================
 
             frame = page.frame_locator(
                 'iframe[name="application-FioriApplication-ZSD_SALESREG_V1-iframe"]'
             )
 
-            # ======================================
             # SELECT LAYOUT
-            # ======================================
 
             st.info(
                 "Selecting Sales Register Layout..."
@@ -1563,9 +1464,7 @@ if st.button("Start Process", type="primary"):
 
             page.wait_for_timeout(2000)
 
-            # ======================================
             # SELECT PAYER
-            # ======================================
 
             frame.locator(
                 '[id="M0:46:::8:78"]'
@@ -1573,17 +1472,7 @@ if st.button("Start Process", type="primary"):
 
             page.wait_for_timeout(2000)
 
-            # ======================================
             # CUSTOMER LIST
-            # ======================================
-
-            customers_text = "\r\n".join(
-                CUSTOMERS
-            )
-
-            pyperclip.copy(
-                customers_text
-            )
 
             frame.locator(
                 '[id="M1:48::btn[24]"]'
@@ -1591,15 +1480,48 @@ if st.button("Start Process", type="primary"):
 
             page.wait_for_timeout(2000)
 
+            # CUSTOMER INPUT
+
+            customer_text = "\r\n".join(CUSTOMERS)
+
+            frame.locator(
+                "body"
+            ).evaluate(
+                """(body, value) => {
+                    const el = document.activeElement;
+
+                    if (el && (
+                        el.tagName === 'TEXTAREA' ||
+                        el.tagName === 'INPUT'
+                    )) {
+                        const setter = Object.getOwnPropertyDescriptor(
+                            el.tagName === 'TEXTAREA'
+                                ? HTMLTextAreaElement.prototype
+                                : HTMLInputElement.prototype,
+                            'value'
+                        ).set;
+
+                        setter.call(el, value);
+
+                        el.dispatchEvent(
+                            new Event('input', {bubbles: true})
+                        );
+
+                        el.dispatchEvent(
+                            new Event('change', {bubbles: true})
+                        );
+                    }
+                }""",
+                customer_text
+            )
+
             frame.locator(
                 '[id="M1:48::btn[8]"]'
             ).click()
 
             page.wait_for_timeout(3000)
 
-            # ======================================
             # EXECUTE REPORT
-            # ======================================
 
             st.info(
                 "Executing Sales Register report..."
@@ -1612,9 +1534,7 @@ if st.button("Start Process", type="primary"):
 
             page.wait_for_timeout(15000)
 
-            # ======================================
             # MAIN SALES REGISTER GRID
-            # ======================================
 
             grid = frame.locator(
                 "#C108-content"
@@ -1625,6 +1545,7 @@ if st.button("Start Process", type="primary"):
                 timeout=60000
             )
 
+            # PART 3B CONTINUES HERE
 
             # ==========================================
             # SAP SALES REGISTER: SELECT LAYOUT
@@ -1700,11 +1621,10 @@ if st.button("Start Process", type="primary"):
             st.success("Layout selection window opened.")
 
             # ==========================================
-            # CLICK /RAJATJAIN SAP LAYOUT
-            # DYNAMIC POSITION-INDEPENDENT SELECTOR
+            # SELECT /RAJATJAIN LAYOUT
             # ==========================================
 
-            print("Finding /RAJATJAIN layout...")
+            st.info("Selecting /RAJATJAIN layout...")
 
             layout_field = frame.locator(
                 'span.lsField__input[ct="CBS"]'
@@ -1712,42 +1632,33 @@ if st.button("Start Process", type="primary"):
                 has_text="/RAJATJAIN"
             )
 
-            # Wait until layout becomes visible
             layout_field.first.wait_for(
                 state="visible",
                 timeout=30000
             )
 
-            # Identify exact matching element
             layout_field = layout_field.filter(
                 has=frame.locator(
                     'text=/^\\/RAJATJAIN$/'
                 )
             ).first
 
-            print(
-                "Matching layout count:",
-                layout_field.count()
-            )
-
-            # Scroll element into view
             layout_field.scroll_into_view_if_needed()
 
-            # Double-click layout
             layout_field.dblclick(
                 force=True,
                 timeout=30000
             )
 
-            print("/RAJATJAIN double-clicked successfully!")
+            st.success("/RAJATJAIN layout selected.")
 
             page.wait_for_timeout(3000)
 
             # ==========================================
-            # RIGHT CLICK ON SALES REGISTER REPORT
+            # RIGHT CLICK SALES REGISTER REPORT
             # ==========================================
 
-            print("Waiting for Sales Register report screen...")
+            st.info("Opening Excel export option...")
 
             main_container = frame.locator(
                 "#M0\\:46"
@@ -1758,15 +1669,13 @@ if st.button("Start Process", type="primary"):
                 timeout=60000
             )
 
-            main_container.click(button="right")
-
-            print("Sales Register report right-clicked!")
+            main_container.click(
+                button="right"
+            )
 
             # ==========================================
             # CLICK SPREADSHEET OPTION
             # ==========================================
-
-            print("Waiting for Spreadsheet option...")
 
             spreadsheet_option = frame.get_by_text(
                 "Spreadsheet...",
@@ -1780,7 +1689,9 @@ if st.button("Start Process", type="primary"):
 
             spreadsheet_option.click()
 
-            print("Spreadsheet option clicked successfully!")
+            # ==========================================
+            # ENTER FILE NAME
+            # ==========================================
 
             frame.get_by_role(
                 "textbox",
@@ -1794,13 +1705,11 @@ if st.button("Start Process", type="primary"):
                 name="Export to..."
             ).click()
 
-            # ======================================
+            # ==========================================
             # DOWNLOAD SAP FILE
-            # ======================================
+            # ==========================================
 
-            st.info(
-                "Waiting for SAP Excel download..."
-            )
+            st.info("Waiting for SAP Excel download...")
 
             with page.expect_download(
                 timeout=60000
@@ -1821,9 +1730,9 @@ if st.button("Start Process", type="primary"):
                     f"SAP download failed: {download_error}"
                 )
 
-            # ======================================
+            # ==========================================
             # SAVE DOWNLOAD
-            # ======================================
+            # ==========================================
 
             found_file = save_download(
                 download,
@@ -1846,9 +1755,9 @@ if st.button("Start Process", type="primary"):
                 found_file.name
             )
 
-            # ======================================
+            # ==========================================
             # VALIDATE SOURCE FILE
-            # ======================================
+            # ==========================================
 
             valid, message = validate_xlsx(
                 found_file
@@ -1860,9 +1769,9 @@ if st.button("Start Process", type="primary"):
 
             st.success(message)
 
-            # ======================================
+            # ==========================================
             # CREATE BOTH REPORTS
-            # ======================================
+            # ==========================================
 
             st.info(
                 "Creating Total Amount and Basic Amount reports..."
@@ -1881,9 +1790,9 @@ if st.button("Start Process", type="primary"):
                 download_dir
             )
 
-            # ======================================
+            # ==========================================
             # SAVE BOTH REPORTS
-            # ======================================
+            # ==========================================
 
             st.info(
                 "Saving both summary reports to Excel..."
@@ -1899,9 +1808,9 @@ if st.button("Start Process", type="primary"):
                 output_file
             )
 
-            # ======================================
+            # ==========================================
             # VALIDATE OUTPUT
-            # ======================================
+            # ==========================================
 
             valid, message = validate_xlsx(
                 output_file
@@ -1920,34 +1829,9 @@ if st.button("Start Process", type="primary"):
                 output_file.name
             )
 
-            st.write(
-                "Output location:",
-                str(output_file)
-            )
-
-            # ======================================
-            # OPEN EXCEL
-            # ======================================
-
-            try:
-
-                open_excel_file(
-                    output_file
-                )
-
-                st.success(
-                    "Updated Sales Register opened in Excel."
-                )
-
-            except OSError as open_error:
-
-                st.warning(
-                    f"Could not open Excel automatically: {open_error}"
-                )
-
-            # ======================================
+            # ==========================================
             # DOWNLOAD BUTTON
-            # ======================================
+            # ==========================================
 
             st.download_button(
                 label="Download Updated Sales Register",
